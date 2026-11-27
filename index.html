@@ -1,0 +1,980 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Flappy Flight</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #060f22;
+    overflow: hidden;
+    font-family: "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+  }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #0a1a3c; touch-action: none; }
+
+  .screen {
+    position: fixed; inset: 0;
+    display: flex; overflow: auto; padding: 16px;
+    background: rgba(10,26,60,.62); color: #fff; text-align: center;
+  }
+  .screen[hidden] { display: none; }
+  .panel {
+    margin: auto; width: 100%; max-width: 560px; padding: 36px 28px;
+    background: rgba(10,26,60,.92); border: 2px solid rgba(255,255,255,.5);
+  }
+  h1 { font-size: clamp(30px, 8vw, 54px); font-weight: 200; }
+  h2 { font-size: 20px; font-weight: 600; letter-spacing: .3em; }
+  p { margin-top: 12px; color: rgba(255,255,255,.8); word-break: keep-all; }
+  .sub { font-size: 13px; color: rgba(255,255,255,.55); }
+  .big { font-size: 68px; font-weight: 200; color: #fff; line-height: 1.1; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin-top: 26px; }
+  button {
+    min-width: 150px; padding: 12px 20px; cursor: pointer;
+    font-family: inherit; font-size: 16px; font-weight: 600;
+    color: #fff; background: transparent; border: 2px solid rgba(255,255,255,.5);
+  }
+  button.primary { color: #0a1a3c; background: #fff; border-color: #fff; }
+  button:hover, button:focus-visible { border-color: #fff; outline: 2px solid #fff; outline-offset: 2px; }
+  table { width: 100%; margin-top: 20px; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 4px; border-bottom: 1px solid rgba(255,255,255,.15); white-space: nowrap; }
+  th { font-size: 12px; color: rgba(255,255,255,.55); }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+
+<div id="startScreen" class="screen">
+  <div class="panel">
+    <h1>FLAPPY FLIGHT</h1>
+    <p>스페이스바를 누르고 있으면 상승하고, 떼면 하강합니다</p>
+    <p class="sub">장애물에 닿으면 즉시 종료 · 젤리 +10점</p>
+    <div class="buttons">
+      <button id="startBtn" class="primary">게임 시작</button>
+      <button id="recordsBtn">기록 보기</button>
+    </div>
+    <p class="sub" id="startBest"></p>
+  </div>
+</div>
+
+<div id="recordsScreen" class="screen" hidden>
+  <div class="panel">
+    <h2>기록</h2>
+    <p class="sub">점수가 높은 순으로 10개까지 이 브라우저에 저장됩니다</p>
+    <table id="recordsTable">
+      <thead><tr><th>순위</th><th>점수</th><th>젤리</th><th>생존</th><th>날짜</th></tr></thead>
+      <tbody id="recordsBody"></tbody>
+    </table>
+    <p id="recordsEmpty">아직 저장된 기록이 없습니다</p>
+    <div class="buttons">
+      <button id="backBtn" class="primary">돌아가기</button>
+      <button id="clearBtn">기록 삭제</button>
+    </div>
+  </div>
+</div>
+
+<div id="overScreen" class="screen" hidden>
+  <div class="panel">
+    <h2>GAME OVER</h2>
+    <p class="big" id="overScore"></p>
+    <p class="sub">최종 점수</p>
+    <p id="overStats"></p>
+    <p class="sub" id="overRecord"></p>
+    <div class="buttons">
+      <button id="retryBtn" class="primary">다시 시작</button>
+      <button id="homeBtn">시작 화면</button>
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+'use strict';
+
+const MIN_W = 720, MIN_H = 600;
+let W = 960, H = 600;
+const PLAY_TOP = 58;
+let PLAY_BOT = H - 52;
+
+const BLUE = '#0a1a3c';
+const WHITE = '#ffffff';
+const w = a => `rgba(255,255,255,${a})`;
+
+const CFG = {
+  planeX: 200,
+  planeR: 12,
+  gravity: 900,
+  thrust: 1600,
+  maxUp: 500,
+  maxDown: 500,
+  baseSpeed: 250,
+  survivalPerSec: 1,
+  jellyScore: 10,
+};
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = arr => arr[(Math.random() * arr.length) | 0];
+
+// ---------- records ----------
+const RECORDS_KEY = 'flappyFlight.records';
+const MAX_RECORDS = 10;
+
+function loadRecords() {
+  try {
+    const saved = localStorage.getItem(RECORDS_KEY);
+    if (saved !== null) {
+      return JSON.parse(saved).filter(r => r && Number.isFinite(r.score)).slice(0, MAX_RECORDS);
+    }
+    // 이전 버전의 최고 점수를 기록으로 옮긴다
+    const old = parseInt(localStorage.getItem('flappyFlight.best') || '0', 10);
+    if (old > 0) return [{ score: old }];
+  } catch (e) {}
+  return [];
+}
+function saveRecords() {
+  try { localStorage.setItem(RECORDS_KEY, JSON.stringify(records)); } catch (e) {}
+}
+let records = loadRecords();
+const bestScore = () => records.length ? records[0].score : 0;
+
+function addRecord() {
+  const entry = { score: Math.floor(score), jellies: jellyCount, time: +elapsed.toFixed(1), date: Date.now() };
+  const prevBest = bestScore();
+  records.push(entry);
+  records.sort((a, b) => b.score - a.score);
+  records = records.slice(0, MAX_RECORDS);
+  saveRecords();
+  lastResult = { entry, rank: records.indexOf(entry) + 1, isNew: entry.score > prevBest };
+}
+
+// ---------- screens ----------
+const $ = id => document.getElementById(id);
+const screens = { start: $('startScreen'), records: $('recordsScreen'), over: $('overScreen') };
+
+function showScreen(name) {
+  for (const key in screens) screens[key].hidden = key !== name;
+  if (document.activeElement) document.activeElement.blur();
+}
+function showStart() {
+  state = 'start';
+  resize();
+  resetGame();
+  $('startBest').textContent = bestScore() ? '최고 기록  ' + bestScore().toLocaleString() : '';
+  showScreen('start');
+}
+function showRecords() {
+  $('recordsBody').replaceChildren(...records.map((r, i) => {
+    const tr = document.createElement('tr');
+    const cells = [
+      i + 1,
+      r.score.toLocaleString(),
+      r.jellies ?? '-',
+      r.time != null ? r.time + '초' : '-',
+      r.date ? new Date(r.date).toLocaleDateString('ko-KR') : '-',
+    ];
+    for (const c of cells) tr.insertCell().textContent = c;
+    return tr;
+  }));
+  $('recordsTable').hidden = !records.length;
+  $('recordsEmpty').hidden = !!records.length;
+  $('clearBtn').hidden = !records.length;
+  $('clearBtn').textContent = '기록 삭제';
+  showScreen('records');
+}
+function showGameOver() {
+  const { entry, rank, isNew } = lastResult;
+  $('overScore').textContent = entry.score.toLocaleString();
+  $('overStats').textContent = '모은 젤리 ' + entry.jellies + '개 · 생존 시간 ' + entry.time.toFixed(1) + '초';
+  $('overRecord').textContent =
+    (isNew ? '★ 신기록!' : '최고 기록 ' + bestScore().toLocaleString()) +
+    (rank ? ' · ' + rank + '위로 저장됨' : '');
+  showScreen('over');
+}
+
+$('startBtn').addEventListener('click', () => startGame());
+$('recordsBtn').addEventListener('click', showRecords);
+$('backBtn').addEventListener('click', showStart);
+$('homeBtn').addEventListener('click', showStart);
+$('retryBtn').addEventListener('click', () => startGame());
+$('clearBtn').addEventListener('click', () => {
+  // 실수로 지우지 않도록 두 번 눌러야 삭제
+  if ($('clearBtn').textContent === '기록 삭제') { $('clearBtn').textContent = '한 번 더 누르면 삭제'; return; }
+  records = [];
+  saveRecords();
+  showRecords();
+});
+
+// ---------- input ----------
+let holding = false;
+const press = () => {
+  if (!screens.records.hidden) return;
+  holding = true;
+  if (state === 'start') startGame();
+  else if (state === 'gameover' && overT > 0.6) startGame();
+};
+const release = () => { holding = false; };
+
+addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.key === ' ') { e.preventDefault(); if (!e.repeat) press(); }
+  else if (e.key === 'Escape' && (!screens.records.hidden || !screens.over.hidden)) showStart();
+});
+addEventListener('keyup', e => {
+  if (e.code === 'Space' || e.key === ' ') { e.preventDefault(); release(); }
+});
+addEventListener('blur', release);
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); press(); });
+addEventListener('pointerup', release);
+addEventListener('pointercancel', release);
+
+// ---------- state ----------
+let state = 'start';
+let plane, obstacles, jellies, trail, particles, rings, sparks;
+let score, jellyCount, elapsed, spawnTimer, lastGapCenter, emitAcc;
+let flashT, shakeT, shakeMag, overT, dieT;
+let scroll = 0, speed = CFG.baseSpeed;
+let lastResult = null;
+
+// ---------- screen size ----------
+// 창 전체를 채운다. 가로 720 x 세로 600은 항상 보이고, 남는 방향으로 월드가 넓어진다.
+// 플레이 중에는 장애물 배치가 깨지지 않도록 월드 크기를 유지하고 확대/축소만 한다.
+function resize() {
+  const vw = innerWidth || MIN_W, vh = innerHeight || MIN_H;
+  if (state === 'start') {
+    const s = Math.min(vw / MIN_W, vh / MIN_H);
+    W = vw / s; H = vh / s;
+    PLAY_BOT = H - 52;
+  }
+  const scale = Math.min(vw / W, vh / H);
+  const dpr = window.devicePixelRatio || 1;
+  canvas.style.width = W * scale + 'px';
+  canvas.style.height = H * scale + 'px';
+  canvas.width = Math.round(W * scale * dpr);
+  canvas.height = Math.round(H * scale * dpr);
+  ctx.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
+}
+addEventListener('resize', () => {
+  const oldH = H;
+  resize();
+  if (state === 'start') plane.y += (H - oldH) * 0.45;
+});
+
+function resetGame() {
+  plane = { y: H * 0.45, vy: 0, rot: 0 };
+  obstacles = []; jellies = []; trail = []; particles = []; rings = []; sparks = [];
+  score = 0; jellyCount = 0; elapsed = 0;
+  spawnTimer = 1.1; lastGapCenter = H * 0.45; emitAcc = 0;
+  flashT = 0; shakeT = 0; shakeMag = 0; dieT = 0; overT = 0;
+  speed = CFG.baseSpeed;
+}
+function startGame() {
+  state = 'start';
+  resize();          // 새 판을 시작할 때 현재 창 크기를 반영
+  resetGame();
+  state = 'playing';
+  showScreen(null);
+}
+
+// ---------- difficulty ----------
+function difficulty() {
+  const t = elapsed;
+  let interval, mul;
+  if (t < 25)       { interval = 1.55; mul = 1.00; }
+  else if (t < 55)  { interval = 1.30; mul = 1.15; }
+  else if (t < 100) { interval = 1.10; mul = 1.32; }
+  else              { interval = 0.92; mul = 1.50; }
+  return { interval, mul, gap: lerp(205, 118, clamp(t / 110, 0, 1)) };
+}
+
+// ---------- obstacle builders ----------
+function addWall(x, top, bottom, side, toothed) {
+  if (side === 'top') top = -20; else bottom = H + 20;
+  if (bottom - top < 24) return;
+  obstacles.push({ type: toothed ? 'spike' : 'block', x, y: top, w: 54, h: bottom - top, side });
+}
+function addPinwheel(x, top, bottom, side) {
+  const r = clamp((bottom - top) / 2 - 10, 26, 58);
+  const cy = (top + bottom) / 2;
+  obstacles.push({
+    type: 'pinwheel', x, y: cy, baseY: cy, r, side, amp: 0,
+    a: rand(0, Math.PI), spin: rand(2.0, 3.4) * (Math.random() < .5 ? -1 : 1)
+  });
+}
+function addRotor(x, top, bottom, side) {
+  const r = clamp((bottom - top) / 2 - 12, 28, 62);
+  const cy = (top + bottom) / 2;
+  obstacles.push({
+    type: 'rotor', x, y: cy, baseY: cy, r, side, amp: 0,
+    a: rand(0, Math.PI), spin: rand(1.6, 2.8) * (Math.random() < .5 ? -1 : 1)
+  });
+}
+function addOrbs(x, top, bottom, side) {
+  const span = bottom - top;
+  const n = clamp(Math.round(span / 95), 1, 3);
+  const step = span / n;
+  for (let i = 0; i < n; i++) {
+    const cy = top + step * (i + 0.5);
+    const r = clamp(step / 2 - 8, 13, 26);
+    const amp = Math.max(0, step / 2 - r - 6);
+    obstacles.push({
+      type: 'orb', x: x + (i % 2) * 34, y: cy, baseY: cy, r, side,
+      amp: Math.min(amp, 26), phase: rand(0, 6.283), rate: rand(1.1, 1.9)
+    });
+  }
+}
+function addDiamonds(x, top, bottom, side) {
+  const span = bottom - top;
+  const n = clamp(Math.round(span / 110), 1, 3);
+  const step = span / n;
+  for (let i = 0; i < n; i++) {
+    const cy = top + step * (i + 0.5);
+    const r = clamp(step / 2 - 10, 14, 30);
+    obstacles.push({
+      type: 'diamond', x: x + (i % 2) * 30, y: cy, baseY: cy, r, side,
+      amp: Math.min(Math.max(0, step / 2 - r - 6), 22), phase: rand(0, 6.283), rate: rand(1.0, 1.7),
+      a: rand(0, Math.PI), spin: rand(1.0, 2.2) * (Math.random() < .5 ? -1 : 1)
+    });
+  }
+}
+
+function addWedge(x, top, bottom, side) {
+  const tip = 52;
+  if (side === 'top') obstacles.push({ type: 'wedge', x, y: -20, h: bottom + 20 - tip, w: 54, tip, side });
+  else                obstacles.push({ type: 'wedge', x, y: top + tip, h: H + 20 - top - tip, w: 54, tip, side });
+}
+function addShutter(x, top, bottom, side) {
+  obstacles.push({ type: 'shutter', x, w: 44, span: bottom - top, side, phase: rand(0, 6.283), rate: rand(1.0, 1.7) });
+}
+function addPendulum(x, top, bottom, side) {
+  const len = clamp((bottom - top) * 0.88, 60, 190);
+  obstacles.push({
+    type: 'pendulum', x, y: side === 'top' ? PLAY_TOP : PLAY_BOT, len, side,
+    base0: side === 'top' ? Math.PI / 2 : -Math.PI / 2,
+    swing: rand(0.7, 1.05), phase: rand(0, 6.283), rate: rand(1.3, 2.1)
+  });
+}
+function addPulsar(x, top, bottom, side) {
+  obstacles.push({
+    type: 'pulsar', x, y: (top + bottom) / 2, baseY: (top + bottom) / 2, side, amp: 0,
+    r: clamp((bottom - top) / 2 - 6, 20, 52), phase: rand(0, 6.283), rate: rand(1.6, 2.6)
+  });
+}
+function addSlider(x, top, bottom, side) {
+  const span = bottom - top;
+  const h = clamp(span * 0.42, 40, 120);
+  const cy = (top + bottom) / 2;
+  obstacles.push({
+    type: 'slider', x, w: 44, h, y: cy, baseY: cy, side,
+    amp: Math.max(0, span / 2 - h / 2), phase: rand(0, 6.283), rate: rand(1.5, 2.4)
+  });
+}
+function addOrbit(x, top, bottom, side) {
+  const cy = (top + bottom) / 2;
+  obstacles.push({
+    type: 'orbit', x, y: cy, baseY: cy, side, amp: 0, r: clamp((bottom - top) / 2 - 14, 26, 66),
+    br: 12, a: rand(0, Math.PI), spin: rand(1.7, 2.9) * (Math.random() < .5 ? -1 : 1)
+  });
+}
+
+const SOLID = ['spike', 'block', 'wedge'];
+const DYNAMIC = ['pinwheel', 'rotor', 'orbs', 'diamonds', 'pendulum', 'pulsar', 'slider', 'orbit', 'shutter'];
+
+function fillRegion(x, top, bottom, side, kind) {
+  if (bottom - top < 86) { addWall(x, top, bottom, side, Math.random() < .5); return; }
+  switch (kind) {
+    case 'spike':     addWall(x, top, bottom, side, true); break;
+    case 'block':     addWall(x, top, bottom, side, false); break;
+    case 'wedge':     addWedge(x, top, bottom, side); break;
+    case 'shutter':   addShutter(x, top, bottom, side); break;
+    case 'pinwheel':  addPinwheel(x, top, bottom, side); break;
+    case 'rotor':     addRotor(x, top, bottom, side); break;
+    case 'orbs':      addOrbs(x, top, bottom, side); break;
+    case 'diamonds':  addDiamonds(x, top, bottom, side); break;
+    case 'pendulum':  addPendulum(x, top, bottom, side); break;
+    case 'pulsar':    addPulsar(x, top, bottom, side); break;
+    case 'slider':    addSlider(x, top, bottom, side); break;
+    case 'orbit':     addOrbit(x, top, bottom, side); break;
+  }
+}
+
+function spawnPattern() {
+  const d = difficulty();
+  const half = d.gap / 2;
+  const lo = PLAY_TOP + half + 16;
+  const hi = PLAY_BOT - half - 16;
+  const gc = clamp(lastGapCenter + rand(-235, 235), lo, hi);
+  lastGapCenter = gc;
+
+  const ox = W + 70;
+  const roll = Math.random();
+  let topKind, botKind;
+  if (roll < 0.30)      { topKind = pick(SOLID); botKind = pick(SOLID); }
+  else if (roll < 0.80) { const f = pick(DYNAMIC); if (Math.random() < .5) { topKind = pick(SOLID); botKind = f; } else { topKind = f; botKind = pick(SOLID); } }
+  else                  { topKind = pick(DYNAMIC); botKind = pick(DYNAMIC); }
+
+  fillRegion(ox, PLAY_TOP, gc - half, 'top', topKind);
+  fillRegion(ox, gc + half, PLAY_BOT, 'bottom', botKind);
+
+  // 통로 한가운데를 가르는 위험물
+  let jellyY = gc;
+  if (d.gap > 170 && Math.random() < 0.42) {
+    const off = half * 0.45 * (Math.random() < .5 ? 1 : -1);
+    obstacles.push({
+      type: 'orb', x: ox, y: gc + off, baseY: gc + off, r: 11, side: 'mid',
+      amp: 0, phase: 0, rate: 1
+    });
+    jellyY = gc - off;
+  }
+
+  const n = 3 + ((Math.random() * 3) | 0);
+  const dirY = Math.random() < .5 ? 1 : -1;
+  for (let i = 0; i < n; i++) {
+    jellies.push({
+      x: ox + 110 + i * 40,
+      y: clamp(jellyY + Math.sin(i * 0.9) * 24 * dirY, PLAY_TOP + 26, PLAY_BOT - 26),
+      r: 10, t: rand(0, 6.28)
+    });
+  }
+}
+
+// ---------- geometry / collision ----------
+function circleRect(cx, cy, cr, rx, ry, rw, rh) {
+  const nx = clamp(cx, rx, rx + rw), ny = clamp(cy, ry, ry + rh);
+  const dx = cx - nx, dy = cy - ny;
+  return dx * dx + dy * dy < cr * cr;
+}
+function circleSeg(cx, cy, cr, x1, y1, x2, y2, sr) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len2 = dx * dx + dy * dy || 1;
+  const t = clamp(((cx - x1) * dx + (cy - y1) * dy) / len2, 0, 1);
+  const ex = cx - (x1 + dx * t), ey = cy - (y1 + dy * t);
+  const r = cr + sr;
+  return ex * ex + ey * ey < r * r;
+}
+function circlePoly(cx, cy, cr, pts) {
+  for (let i = 0; i < pts.length; i += 2) {
+    const j = (i + 2) % pts.length;
+    if (circleSeg(cx, cy, cr, pts[i], pts[i + 1], pts[j], pts[j + 1], 0)) return true;
+  }
+  let inside = false;
+  for (let i = 0, k = pts.length - 2; i < pts.length; k = i, i += 2) {
+    const xi = pts[i], yi = pts[i + 1], xk = pts[k], yk = pts[k + 1];
+    if ((yi > cy) !== (yk > cy) && cx < (xk - xi) * (cy - yi) / (yk - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+const TOOTH_N = 4;
+function toothPoly(o, i) {
+  const sw = o.w / TOOTH_N;
+  const edgeY = o.side === 'top' ? o.y + o.h : o.y;
+  const tip = o.side === 'top' ? 20 : -20;
+  return [o.x + i * sw, edgeY, o.x + (i + 0.5) * sw, edgeY + tip, o.x + (i + 1) * sw, edgeY];
+}
+function wedgePoly(o) {
+  const edgeY = o.side === 'top' ? o.y + o.h : o.y;
+  const tip = o.side === 'top' ? o.tip : -o.tip;
+  return [o.x, edgeY, o.x + o.w / 2, edgeY + tip, o.x + o.w, edgeY];
+}
+function shutterRect(o) {
+  const k = 0.34 + 0.66 * (0.5 + 0.5 * Math.sin(o.phase));
+  const len = o.span * k;
+  return o.side === 'top'
+    ? { x: o.x, y: -20, w: o.w, h: PLAY_TOP + len + 20 }
+    : { x: o.x, y: PLAY_BOT - len, w: o.w, h: H + 20 - PLAY_BOT + len };
+}
+function pendulumTip(o) {
+  const a = o.base0 + Math.sin(o.phase) * o.swing;
+  return [o.x + Math.cos(a) * o.len, o.y + Math.sin(a) * o.len];
+}
+function pulsarR(o) { return o.r * (0.5 + 0.5 * (0.5 + 0.5 * Math.sin(o.phase))); }
+
+function diamondPoly(o) {
+  const c = Math.cos(o.a), s = Math.sin(o.a);
+  const p = [];
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2;
+    const px = Math.cos(a) * o.r, py = Math.sin(a) * o.r;
+    p.push(o.x + px * c - py * s, o.y + px * s + py * c);
+  }
+  return p;
+}
+
+function hitsObstacle(o, px, py, pr) {
+  switch (o.type) {
+    case 'block':
+      return circleRect(px, py, pr, o.x, o.y, o.w, o.h);
+    case 'spike': {
+      if (circleRect(px, py, pr, o.x, o.y, o.w, o.h)) return true;
+      for (let i = 0; i < TOOTH_N; i++) if (circlePoly(px, py, pr, toothPoly(o, i))) return true;
+      return false;
+    }
+    case 'pinwheel': {
+      const dx = px - o.x, dy = py - o.y;
+      if (dx * dx + dy * dy < (pr + 9) * (pr + 9)) return true;
+      for (let i = 0; i < 4; i++) {
+        const a = o.a + i * Math.PI / 2;
+        if (circleSeg(px, py, pr, o.x, o.y, o.x + Math.cos(a) * o.r, o.y + Math.sin(a) * o.r, 5)) return true;
+      }
+      return false;
+    }
+    case 'rotor': {
+      const c = Math.cos(o.a) * o.r, s = Math.sin(o.a) * o.r;
+      return circleSeg(px, py, pr, o.x - c, o.y - s, o.x + c, o.y + s, 5);
+    }
+    case 'orb': {
+      const dx = px - o.x, dy = py - o.y, r = pr + o.r;
+      return dx * dx + dy * dy < r * r;
+    }
+    case 'diamond':
+      return circlePoly(px, py, pr, diamondPoly(o));
+    case 'wedge':
+      return circleRect(px, py, pr, o.x, o.y, o.w, o.h) || circlePoly(px, py, pr, wedgePoly(o));
+    case 'shutter': {
+      const r = shutterRect(o);
+      return circleRect(px, py, pr, r.x, r.y, r.w, r.h);
+    }
+    case 'pendulum': {
+      const [tx, ty] = pendulumTip(o);
+      return circleSeg(px, py, pr, o.x, o.y, tx, ty, 4) ||
+             (px - tx) ** 2 + (py - ty) ** 2 < (pr + 13) ** 2;
+    }
+    case 'pulsar': {
+      const r = pulsarR(o) + pr;
+      return (px - o.x) ** 2 + (py - o.y) ** 2 < r * r;
+    }
+    case 'slider':
+      return circleRect(px, py, pr, o.x, o.y - o.h / 2, o.w, o.h);
+    case 'orbit': {
+      const c = Math.cos(o.a) * o.r, s = Math.sin(o.a) * o.r;
+      if (circleSeg(px, py, pr, o.x - c, o.y - s, o.x + c, o.y + s, 2.5)) return true;
+      const rr = (pr + o.br) ** 2;
+      return (px - o.x - c) ** 2 + (py - o.y - s) ** 2 < rr ||
+             (px - o.x + c) ** 2 + (py - o.y + s) ** 2 < rr;
+    }
+  }
+  return false;
+}
+
+// ---------- effects ----------
+function burst(x, y, n, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, 6.283), s = rand(spd * .25, spd);
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(.3, .85), max: .85, r: rand(1.5, 3.6) });
+  }
+}
+function shake(mag, t) { shakeMag = Math.max(shakeMag, mag); shakeT = Math.max(shakeT, t); }
+
+function die(x, y) {
+  state = 'dying';
+  dieT = 0;
+  plane.vy = -240;
+  flashT = 0.34;
+  shake(20, 0.5);
+  rings.push({ x, y, r: 14, max: 78, life: .5 });
+  rings.push({ x: CFG.planeX, y: plane.y, r: 16, max: 160, life: .7 });
+  burst(x, y, 20, 320);
+  burst(CFG.planeX, plane.y, 34, 420);
+  addRecord();
+}
+
+// ---------- update ----------
+function update(dt) {
+  const d = difficulty();
+
+  if (state === 'playing') { elapsed += dt; speed = CFG.baseSpeed * d.mul; }
+  if (state === 'start') speed = CFG.baseSpeed * 0.5;
+  if (state === 'dying' || state === 'gameover') speed *= Math.pow(0.12, dt);
+  scroll += speed * dt;
+
+  if (state === 'playing') {
+    plane.vy += (holding ? CFG.gravity - CFG.thrust : CFG.gravity) * dt;
+    plane.vy = clamp(plane.vy, -CFG.maxUp, CFG.maxDown);
+    plane.y += plane.vy * dt;
+    const top = PLAY_TOP + CFG.planeR, bot = PLAY_BOT - CFG.planeR;
+    if (plane.y < top) { plane.y = top; plane.vy = Math.max(plane.vy, 0); }
+    if (plane.y > bot) { plane.y = bot; plane.vy = Math.min(plane.vy, 0); }
+  } else if (state === 'dying') {
+    dieT += dt;
+    plane.vy += CFG.gravity * 1.15 * dt;
+    plane.y += plane.vy * dt;
+    plane.rot += dt * 4.5;
+    if (dieT > 1.4 || plane.y > H + 80) { state = 'gameover'; overT = 0; showGameOver(); }
+  } else if (state === 'gameover') {
+    overT += dt;
+  } else if (state === 'start') {
+    plane.y = H * 0.45 + Math.sin(performance.now() / 520) * 18;
+  }
+  if (state !== 'dying') plane.rot = lerp(plane.rot, clamp(plane.vy / 760, -0.5, 0.6), 1 - Math.pow(0.001, dt));
+
+  // 비행기 궤적 입자
+  if (state !== 'gameover') {
+    const rate = holding ? 110 : 55;
+    emitAcc += rate * dt;
+    while (emitAcc >= 1) {
+      emitAcc -= 1;
+      const a = plane.rot;
+      const tx = CFG.planeX - Math.cos(a) * 15, ty = plane.y - Math.sin(a) * 15;
+      trail.push({
+        x: tx + rand(-2, 2), y: ty + rand(-3, 3),
+        r: holding ? rand(2.4, 4.2) : rand(1.6, 3),
+        vy: rand(-14, 14), life: rand(.8, 1.5), max: 1.5
+      });
+    }
+  }
+
+  if (state === 'playing') {
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) { spawnPattern(); spawnTimer = d.interval; }
+  }
+
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    const o = obstacles[i];
+    o.x -= speed * dt;
+    if (o.spin !== undefined) o.a += o.spin * dt;
+    if (o.rate !== undefined) o.phase += o.rate * dt;
+    if (o.amp) o.y = o.baseY + Math.sin(o.phase) * o.amp;
+    if (o.x < -160) obstacles.splice(i, 1);
+  }
+
+  for (let i = jellies.length - 1; i >= 0; i--) {
+    const j = jellies[i];
+    j.x -= speed * dt;
+    j.t += dt * 3;
+    if (j.x < -40) { jellies.splice(i, 1); continue; }
+    if (state === 'playing') {
+      const dx = j.x - CFG.planeX, dy = j.y - plane.y;
+      if (dx * dx + dy * dy < (j.r + CFG.planeR + 4) ** 2) {
+        jellies.splice(i, 1);
+        score += CFG.jellyScore;
+        jellyCount++;
+        rings.push({ x: j.x, y: j.y, r: j.r, max: 40, life: .38 });
+        sparks.push({ x: j.x, y: j.y, life: .7, text: '+' + CFG.jellyScore });
+      }
+    }
+  }
+
+  if (state === 'playing') {
+    score += CFG.survivalPerSec * dt;
+    for (const o of obstacles) {
+      if (o.x > W + 80 || o.x < -160) continue;
+      if (hitsObstacle(o, CFG.planeX, plane.y, CFG.planeR)) { die(CFG.planeX + 8, plane.y); break; }
+    }
+  }
+
+  for (let i = trail.length - 1; i >= 0; i--) {
+    const p = trail[i];
+    p.life -= dt;
+    if (p.life <= 0) { trail.splice(i, 1); continue; }
+    p.x -= speed * dt;
+    p.y += p.vy * dt;
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vy += 380 * dt; p.vx *= 0.96;
+  }
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i];
+    r.life -= dt;
+    r.r += (r.max - r.r) * (1 - Math.pow(0.002, dt));
+    r.x -= speed * dt;
+    if (r.life <= 0) rings.splice(i, 1);
+  }
+  for (let i = sparks.length - 1; i >= 0; i--) {
+    const s = sparks[i];
+    s.life -= dt; s.y -= 40 * dt; s.x -= speed * dt;
+    if (s.life <= 0) sparks.splice(i, 1);
+  }
+
+  if (flashT > 0) flashT -= dt;
+  if (shakeT > 0) { shakeT -= dt; if (shakeT <= 0) shakeMag = 0; }
+}
+
+// ---------- drawing ----------
+function drawBackground() {
+  ctx.fillStyle = BLUE;
+  ctx.fillRect(0, 0, W, H);
+
+  // 원경 점 (패럴랙스)
+  const dots = (spacing, par, size, alpha, seedY) => {
+    ctx.fillStyle = w(alpha);
+    const total = W + spacing;
+    for (let i = 0; i * spacing < total; i++) {
+      const x = ((i * spacing - scroll * par) % total + total) % total;
+      const y = PLAY_TOP + ((i * seedY) % 1000) / 1000 * (PLAY_BOT - PLAY_TOP);
+      ctx.fillRect(x, y, size, size);
+    }
+  };
+  dots(96, 0.08, 2, .10, 617);
+  dots(134, 0.18, 3, .07, 271);
+}
+
+function drawBounds() {
+  ctx.fillStyle = w(.035);
+  ctx.fillRect(0, 0, W, PLAY_TOP);
+  ctx.fillRect(0, PLAY_BOT, W, H - PLAY_BOT);
+
+  ctx.strokeStyle = w(.28);
+  ctx.lineWidth = 2;
+  ctx.setLineDash([16, 14]);
+  ctx.lineDashOffset = scroll % 30;
+  ctx.beginPath();
+  ctx.moveTo(0, PLAY_TOP); ctx.lineTo(W, PLAY_TOP);
+  ctx.moveTo(0, PLAY_BOT); ctx.lineTo(W, PLAY_BOT);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawObstacle(o) {
+  ctx.fillStyle = WHITE;
+  ctx.strokeStyle = WHITE;
+
+  if (o.type === 'block') {
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    return;
+  }
+  if (o.type === 'spike') {
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    for (let i = 0; i < TOOTH_N; i++) {
+      const p = toothPoly(o, i);
+      ctx.beginPath();
+      ctx.moveTo(p[0], p[1]); ctx.lineTo(p[2], p[3]); ctx.lineTo(p[4], p[5]);
+      ctx.closePath(); ctx.fill();
+    }
+    return;
+  }
+  if (o.type === 'wedge') {
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    const p = wedgePoly(o);
+    ctx.beginPath();
+    ctx.moveTo(p[0], p[1]); ctx.lineTo(p[2], p[3]); ctx.lineTo(p[4], p[5]);
+    ctx.closePath(); ctx.fill();
+    return;
+  }
+  if (o.type === 'shutter') {
+    const r = shutterRect(o);
+    ctx.strokeStyle = w(.18);
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 8]);
+    ctx.beginPath();
+    ctx.moveTo(o.x + o.w / 2, o.side === 'top' ? PLAY_TOP : PLAY_BOT);
+    ctx.lineTo(o.x + o.w / 2, o.side === 'top' ? PLAY_TOP + o.span : PLAY_BOT - o.span);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = WHITE;
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+    return;
+  }
+  if (o.type === 'pendulum') {
+    const [tx, ty] = pendulumTip(o);
+    ctx.strokeStyle = WHITE;
+    ctx.lineWidth = 8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(o.x, o.y); ctx.lineTo(tx, ty);
+    ctx.stroke();
+    ctx.lineCap = 'butt';
+    ctx.beginPath(); ctx.arc(tx, ty, 13, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(o.x, o.y, 5, 0, 6.283); ctx.fill();
+    return;
+  }
+
+  // 공중 장애물 지지선
+  if (o.side === 'top' || o.side === 'bottom') {
+    ctx.strokeStyle = w(.22);
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(o.x, o.y);
+    ctx.lineTo(o.x, o.side === 'top' ? PLAY_TOP : PLAY_BOT);
+    ctx.stroke();
+    ctx.strokeStyle = WHITE;
+  }
+
+  if (o.type === 'pinwheel') {
+    ctx.save();
+    ctx.translate(o.x, o.y);
+    ctx.rotate(o.a);
+    for (let i = 0; i < 4; i++) {
+      ctx.save();
+      ctx.rotate(i * Math.PI / 2);
+      ctx.beginPath();
+      ctx.moveTo(0, -8); ctx.lineTo(o.r, 0); ctx.lineTo(0, 8);
+      ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+  } else if (o.type === 'rotor') {
+    ctx.save();
+    ctx.translate(o.x, o.y);
+    ctx.rotate(o.a);
+    ctx.lineWidth = 10;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-o.r, 0); ctx.lineTo(o.r, 0);
+    ctx.stroke();
+    ctx.restore();
+    ctx.lineCap = 'butt';
+  } else if (o.type === 'orb') {
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r, 0, 6.283);
+    ctx.fill();
+  } else if (o.type === 'diamond') {
+    const p = diamondPoly(o);
+    ctx.beginPath();
+    ctx.moveTo(p[0], p[1]);
+    for (let i = 2; i < p.length; i += 2) ctx.lineTo(p[i], p[i + 1]);
+    ctx.closePath(); ctx.fill();
+  } else if (o.type === 'pulsar') {
+    const r = pulsarR(o);
+    ctx.beginPath(); ctx.arc(o.x, o.y, r, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = w(.3);
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(o.x, o.y, o.r, 0, 6.283); ctx.stroke();
+  } else if (o.type === 'slider') {
+    ctx.fillRect(o.x, o.y - o.h / 2, o.w, o.h);
+  } else if (o.type === 'orbit') {
+    const c = Math.cos(o.a) * o.r, s = Math.sin(o.a) * o.r;
+    ctx.strokeStyle = w(.55);
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(o.x - c, o.y - s); ctx.lineTo(o.x + c, o.y + s);
+    ctx.stroke();
+    ctx.beginPath(); ctx.arc(o.x + c, o.y + s, o.br, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(o.x - c, o.y - s, o.br, 0, 6.283); ctx.fill();
+  }
+}
+
+function drawJelly(j) {
+  const pulse = 1 + Math.sin(j.t) * 0.12;
+  ctx.strokeStyle = WHITE;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(j.x, j.y, j.r * pulse, 0, 6.283);
+  ctx.stroke();
+  ctx.fillStyle = WHITE;
+  ctx.beginPath();
+  ctx.arc(j.x, j.y, 2.6, 0, 6.283);
+  ctx.fill();
+}
+
+function drawPlane() {
+  ctx.save();
+  ctx.translate(CFG.planeX, plane.y);
+  ctx.rotate(plane.rot);
+  ctx.fillStyle = WHITE;
+  ctx.beginPath();
+  ctx.moveTo(20, 0);
+  ctx.lineTo(-14, -12);
+  ctx.lineTo(-8, 0);
+  ctx.lineTo(-14, 12);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawHUD() {
+  const by = 24;
+  ctx.textBaseline = 'alphabetic';
+
+  ctx.textAlign = 'left';
+  ctx.font = '600 12px system-ui, sans-serif';
+  ctx.fillStyle = w(.72);
+  ctx.fillText('젤리 ' + jellyCount + '   ·   ' + elapsed.toFixed(1) + '초', 28, by + 26);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = WHITE;
+  ctx.font = '300 38px system-ui, sans-serif';
+  ctx.fillText(Math.floor(score).toLocaleString(), W - 28, by + 26);
+}
+
+function render() {
+  ctx.save();
+  if (shakeT > 0) {
+    const k = shakeMag * (shakeT / 0.3);
+    ctx.translate(rand(-k, k), rand(-k, k));
+  }
+
+  drawBackground();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, PLAY_TOP, W, PLAY_BOT - PLAY_TOP);
+  ctx.clip();
+
+  // 궤적
+  for (const p of trail) {
+    const k = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = k * 0.55;
+    ctx.fillStyle = WHITE;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * (0.35 + k * 0.65), 0, 6.283);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  for (const o of obstacles) if (o.x > -160 && o.x < W + 180) drawObstacle(o);
+  for (const j of jellies) if (j.x > -40 && j.x < W + 40) drawJelly(j);
+
+  for (const r of rings) {
+    ctx.globalAlpha = clamp(r.life / .45, 0, 1) * .75;
+    ctx.strokeStyle = WHITE;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 6.283); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  for (const p of particles) {
+    const k = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = k;
+    ctx.fillStyle = WHITE;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * k + 0.5, 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  drawBounds();
+
+  if (state !== 'gameover' || plane.y < H + 60) drawPlane();
+
+  ctx.textAlign = 'center';
+  ctx.font = '600 16px system-ui, sans-serif';
+  ctx.fillStyle = WHITE;
+  for (const s of sparks) {
+    ctx.globalAlpha = clamp(s.life / 0.7, 0, 1);
+    ctx.fillText(s.text, s.x, s.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  if (flashT > 0) {
+    ctx.fillStyle = w(clamp(flashT / 0.3, 0, 1) * 0.22);
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  if (state === 'playing' || state === 'dying') drawHUD();
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+
+showStart();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
