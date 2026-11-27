@@ -41,6 +41,14 @@
   table { width: 100%; margin-top: 20px; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
   th, td { padding: 6px 4px; border-bottom: 1px solid rgba(255,255,255,.15); white-space: nowrap; }
   th { font-size: 12px; color: rgba(255,255,255,.55); }
+  #pauseBtn {
+    position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+    min-width: 0; padding: 6px 14px; font-size: 13px;
+  }
+  #pauseBtn[hidden] { display: none; }
+  .versions { margin-top: 20px; text-align: left; }
+  .versions h3 { margin-top: 18px; font-size: 15px; }
+  .versions ul { margin: 6px 0 0 18px; font-size: 13px; line-height: 1.7; color: rgba(255,255,255,.75); }
 </style>
 </head>
 <body>
@@ -54,8 +62,10 @@
     <div class="buttons">
       <button id="startBtn" class="primary">게임 시작</button>
       <button id="recordsBtn">기록 보기</button>
+      <button id="versionsBtn">버전 기록</button>
     </div>
     <p class="sub" id="startBest"></p>
+    <p class="sub" id="startVersion"></p>
   </div>
 </div>
 
@@ -74,6 +84,29 @@
     </div>
   </div>
 </div>
+
+<div id="versionsScreen" class="screen" hidden>
+  <div class="panel">
+    <h2>버전 기록</h2>
+    <div id="versionsList" class="versions"></div>
+    <div class="buttons">
+      <button id="versionsBackBtn" class="primary">돌아가기</button>
+    </div>
+  </div>
+</div>
+
+<div id="pauseScreen" class="screen" hidden>
+  <div class="panel">
+    <h2>일시정지</h2>
+    <p class="sub">ESC를 누르면 계속합니다 · 시작 화면으로 가면 이번 판은 기록에 저장되지 않습니다</p>
+    <div class="buttons">
+      <button id="resumeBtn" class="primary">계속하기</button>
+      <button id="quitBtn">시작 화면</button>
+    </div>
+  </div>
+</div>
+
+<button id="pauseBtn" hidden>일시정지 (ESC)</button>
 
 <div id="overScreen" class="screen" hidden>
   <div class="panel">
@@ -121,6 +154,14 @@ const lerp = (a, b, t) => a + (b - a) * t;
 const rand = (a, b) => a + Math.random() * (b - a);
 const pick = arr => arr[(Math.random() * arr.length) | 0];
 
+// ---------- versions ----------
+// 게임을 수정할 때마다 맨 위에 새 버전을 추가한다
+const VERSIONS = [
+  { v: '1.2', date: '2026-11-27', notes: ['게임 중 일시정지 (ESC 키, 화면 버튼)', '일시정지 화면에서 시작 화면으로 돌아가기', '버전 기록 화면'] },
+  { v: '1.1', date: '2026-11-27', notes: ['창 전체를 채우는 화면', '시작 화면', '상위 10개 기록 저장 및 보기', '게임 오버 화면에 다시 시작 / 시작 화면 버튼'] },
+  { v: '1.0', date: '', notes: ['최초 버전'] },
+];
+
 // ---------- records ----------
 const RECORDS_KEY = 'flappyFlight.records';
 const MAX_RECORDS = 10;
@@ -155,14 +196,34 @@ function addRecord() {
 
 // ---------- screens ----------
 const $ = id => document.getElementById(id);
-const screens = { start: $('startScreen'), records: $('recordsScreen'), over: $('overScreen') };
+const screens = {
+  start: $('startScreen'), records: $('recordsScreen'), versions: $('versionsScreen'),
+  pause: $('pauseScreen'), over: $('overScreen'),
+};
 
 function showScreen(name) {
   for (const key in screens) screens[key].hidden = key !== name;
   if (document.activeElement) document.activeElement.blur();
+  $('pauseBtn').hidden = !(state === 'playing' && !paused);
 }
+function setPaused(value) {
+  if (state !== 'playing') return;
+  paused = value;
+  holding = false;
+  showScreen(paused ? 'pause' : null);
+}
+function showVersions() { showScreen('versions'); }
+$('startVersion').textContent = 'v' + VERSIONS[0].v;
+$('versionsList').replaceChildren(...VERSIONS.flatMap(({ v, date, notes }) => {
+  const title = document.createElement('h3');
+  title.textContent = 'v' + v + (date ? '  ·  ' + date : '');
+  const list = document.createElement('ul');
+  for (const note of notes) list.appendChild(document.createElement('li')).textContent = note;
+  return [title, list];
+}));
 function showStart() {
   state = 'start';
+  paused = false;
   resize();
   resetGame();
   $('startBest').textContent = bestScore() ? '최고 기록  ' + bestScore().toLocaleString() : '';
@@ -201,6 +262,11 @@ $('startBtn').addEventListener('click', () => startGame());
 $('recordsBtn').addEventListener('click', showRecords);
 $('backBtn').addEventListener('click', showStart);
 $('homeBtn').addEventListener('click', showStart);
+$('versionsBtn').addEventListener('click', showVersions);
+$('versionsBackBtn').addEventListener('click', showStart);
+$('pauseBtn').addEventListener('click', () => setPaused(true));
+$('resumeBtn').addEventListener('click', () => setPaused(false));
+$('quitBtn').addEventListener('click', showStart);
 $('retryBtn').addEventListener('click', () => startGame());
 $('clearBtn').addEventListener('click', () => {
   // 실수로 지우지 않도록 두 번 눌러야 삭제
@@ -213,7 +279,7 @@ $('clearBtn').addEventListener('click', () => {
 // ---------- input ----------
 let holding = false;
 const press = () => {
-  if (!screens.records.hidden) return;
+  if (paused || (state === 'start' && screens.start.hidden)) return;
   holding = true;
   if (state === 'start') startGame();
   else if (state === 'gameover' && overT > 0.6) startGame();
@@ -222,7 +288,10 @@ const release = () => { holding = false; };
 
 addEventListener('keydown', e => {
   if (e.code === 'Space' || e.key === ' ') { e.preventDefault(); if (!e.repeat) press(); }
-  else if (e.key === 'Escape' && (!screens.records.hidden || !screens.over.hidden)) showStart();
+  else if (e.key === 'Escape' && !e.repeat) {
+    if (state === 'playing') setPaused(!paused);
+    else if (!screens.records.hidden || !screens.versions.hidden || !screens.over.hidden) showStart();
+  }
 });
 addEventListener('keyup', e => {
   if (e.code === 'Space' || e.key === ' ') { e.preventDefault(); release(); }
@@ -234,6 +303,7 @@ addEventListener('pointercancel', release);
 
 // ---------- state ----------
 let state = 'start';
+let paused = false;
 let plane, obstacles, jellies, trail, particles, rings, sparks;
 let score, jellyCount, elapsed, spawnTimer, lastGapCenter, emitAcc;
 let flashT, shakeT, shakeMag, overT, dieT;
@@ -277,6 +347,7 @@ function startGame() {
   resize();          // 새 판을 시작할 때 현재 창 크기를 반영
   resetGame();
   state = 'playing';
+  paused = false;
   showScreen(null);
 }
 
@@ -581,6 +652,7 @@ function die(x, y) {
   burst(x, y, 20, 320);
   burst(CFG.planeX, plane.y, 34, 420);
   addRecord();
+  $('pauseBtn').hidden = true;
 }
 
 // ---------- update ----------
@@ -967,7 +1039,7 @@ let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
-  update(dt);
+  if (!paused) update(dt);
   render();
   requestAnimationFrame(frame);
 }
